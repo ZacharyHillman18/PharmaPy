@@ -299,3 +299,143 @@ def test_cascade_replay_reports_what_the_inner_loop_did(cascade):
     received = cascade.result.couplings['R01->R02']['vol_flow']
 
     np.testing.assert_allclose(reported, received, rtol=REPLAY_RTOL)
+
+
+# ---------------------------------------------------------------------
+# A recycle whose split R02's controller sets
+# ---------------------------------------------------------------------
+RECYCLE_LABEL = 'R02->R01'
+
+
+def _ramped_split(time, unit):
+    """0.2 of R02's outlet back to R01, ramped to 0.6 over the middle fifth."""
+    ramp = min(max((time - 0.4 * RUN) / (0.2 * RUN), 0.0), 1.0)
+
+    return 0.2 + 0.4 * ramp
+
+
+def _split_from_c(time, unit):
+    """More recycle while R02's [C] is short of 1.05 times open loop."""
+    c_set = 1.05 * C_OPEN_LOOP
+    measured = float(unit.Phases.Liquids[0].mole_conc[C_INDEX])
+
+    # Capped at 0.6: at 0.9 this pair's iterated recycle stalls just above
+    # tear_tol, with a fixed fraction as much as with a controlled one.
+    return min(max(0.3 + 5.0 * (c_set - measured) / c_set, 0.0), 0.6)
+
+
+class RecycleSplit(ContinuousVesselController):
+    """R02's controller: its level and temperature, and the recycle's share.
+
+    The share is written to the link's split key on every evaluation, as a
+    jacket controller writes the utility temperature.
+    """
+
+    def __init__(self, split):
+        super().__init__(temp_func=lambda t: TEMP)
+        self.split = split
+
+    def actuate(self, time, completed_state, unit, resolved_inlets=None,
+                resolved_outlets=None):
+
+        super().actuate(time, completed_state, unit, resolved_inlets,
+                        resolved_outlets)
+
+        key = StreamLink.split_key_for(RECYCLE_LABEL)
+        self.operating_conditions[key] = self.split(time, unit)
+
+
+def _split_pair(split, order=None):
+    """R01 -> R02 with a recycle whose split R02's controller sets.
+
+    The link's own fraction is 0: until the controller opens it, the split
+    is closed.
+    """
+    r01 = _reactor(_level_and_temperature())
+    r02 = _reactor(RecycleSplit(split), fed=False)
+
+    cv = ConcurrentVessel({'R01': r01, 'R02': r02},
+                          [StreamLink('R01', 'R02'),
+                           StreamLink('R02', 'R01', fraction=0.0)],
+                          integrator=ScipyBackend(options={'maxh': 60}),
+                          order=order)
+    cv.solve_unit(time_grid=GRID, verbose=False)
+
+    return cv
+
+
+@pytest.fixture(scope='module')
+def ramped_split():
+    return _split_pair(_ramped_split)
+
+
+def test_controlled_split_is_applied_and_recorded(ramped_split):
+    """The recycle takes the share R02's controller set, at every point."""
+    time = np.asarray(ramped_split.result.time)
+    recorded = ramped_split.result.couplings[RECYCLE_LABEL]
+
+    asked = np.array([_ramped_split(t, None) for t in time])
+    np.testing.assert_allclose(recorded['fraction'], asked, rtol=1e-12)
+
+    outlet = np.ravel(ramped_split.R02.result.outlet_vol_flow)
+    np.testing.assert_allclose(recorded['vol_flow'], asked * outlet,
+                               rtol=REPLAY_RTOL)
+
+
+def test_product_follows_controlled_split(ramped_split):
+    """What leaves the system is the share the recycle did not take."""
+    time = np.asarray(ramped_split.result.time)
+    asked = np.array([_ramped_split(t, None) for t in time])
+    outlet = np.ravel(ramped_split.R02.result.outlet_vol_flow)
+
+    np.testing.assert_allclose(ramped_split.product_share_history(),
+                               1.0 - asked, rtol=1e-12)
+    np.testing.assert_allclose(ramped_split.outputs['vol_flow'],
+                               (1.0 - asked) * outlet, rtol=REPLAY_RTOL)
+    assert ramped_split.Outlet.vol_flow == pytest.approx(
+        (1.0 - asked[-1]) * outlet[-1], rel=1e-8)
+
+
+def test_fixed_split_is_recorded():
+    """A link nobody controls records its fixed share."""
+    cv = _pair(_reactor(_level_and_temperature()),
+               _reactor(_level_and_temperature(), fed=False))
+
+    np.testing.assert_allclose(cv.result.couplings['R01->R02']['fraction'],
+                               1.0)
+
+
+def test_state_controlled_split_does_not_depend_on_evaluation_order():
+    """A split set from R02's own state, with either link torn."""
+    cv = _split_pair(_split_from_c)
+    reordered = _split_pair(_split_from_c, order=['R02', 'R01'])
+
+    share = np.asarray(cv.result.couplings[RECYCLE_LABEL]['fraction'])
+    assert np.ptp(share) > 0.05  # the controller did move the split
+
+    assert [link.label for link in cv.tears] == [RECYCLE_LABEL]
+    assert [link.label for link in reordered.tears] == ['R01->R02']
+    assert _order_gap(cv, reordered) < ORDER_RTOL
+
+
+def test_controlled_split_as_algebraic_tear_matches_iterated(ramped_split):
+    """With the recycle as algebraic states, the split is the same."""
+    backends = pytest.importorskip('PharmaPy.IntegratorBackends')
+
+    try:
+        integrator = backends.AssimuloDAEBackend(options={'maxh': 60})
+    except Exception:  # Assimulo is optional
+        pytest.skip('needs Assimulo')
+
+    r01 = _reactor(_level_and_temperature())
+    r02 = _reactor(RecycleSplit(_ramped_split), fed=False)
+    cv = ConcurrentVessel({'R01': r01, 'R02': r02},
+                          [StreamLink('R01', 'R02'),
+                           StreamLink('R02', 'R01', fraction=0.0)],
+                          integrator=integrator, tear_mode='algebraic')
+    cv.solve_unit(time_grid=GRID, verbose=False)
+
+    np.testing.assert_allclose(
+        cv.result.couplings[RECYCLE_LABEL]['fraction'],
+        ramped_split.result.couplings[RECYCLE_LABEL]['fraction'], rtol=1e-12)
+    assert _order_gap(cv, ramped_split) < 1e-4

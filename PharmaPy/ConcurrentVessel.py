@@ -47,6 +47,14 @@ has exactly one controller; that controller just observes a neighbour. The
 results replay runs every member together, so what such a controller saw
 during the run is what it sees during the replay.
 
+A link's split is a manipulated variable too. The source member's
+controller may set the share of its outlet a link takes, at every
+evaluation, by writing it to ``operating_conditions[link.split_key]``, as a
+jacket controller writes ``unit.UTILITY_TEMPERATURE``. Without it the link
+takes its fixed ``fraction``. The share applied is recorded in
+``result.couplings[label]['fraction']``, and what leaves the system follows
+it.
+
 Flowsheets
 ----------
 A ConcurrentVessel can be a single node of a SimulationExec flowsheet. It is
@@ -72,7 +80,7 @@ import warnings
 from contextlib import contextmanager
 
 from PharmaPy import xp as np
-from PharmaPy.DataClasses import StateCollection, StateVariable
+from PharmaPy.DataClasses import OperatingKey, StateCollection, StateVariable
 from PharmaPy.IntegratorBackends import ScipyBackend
 from PharmaPy.MultiPhaseVessel import MultiPhaseVessel
 
@@ -91,9 +99,11 @@ class StreamLink:
         Member names. The source must be a continuous unit, since only a
         continuous unit discharges a stream while it runs.
     fraction : float, optional
-        Share of the source's outlet flow sent along this link, in (0, 1].
+        Share of the source's outlet flow sent along this link, in [0, 1].
         Whatever share no link takes leaves the ConcurrentVessel: it is the
         product if the source is the exit member, and a purge otherwise.
+        The source's controller may override it as the system runs; see
+        ``split_key``.
     inlet : int, optional
         The sink's inlet connection this link feeds. The default, None, adds
         a new connection built from the source's outlet stream and leaves
@@ -122,6 +132,24 @@ class StreamLink:
             return self.name
 
         return f"{self.source}->{self.sink}"
+
+    @staticmethod
+    def split_key_for(label):
+        """The operating condition that sets the split of link ``label``."""
+        return OperatingKey("fraction", component=label, port="link")
+
+    @property
+    def split_key(self):
+        """
+        The operating condition through which the source member's controller
+        sets this link's share of the outlet, overriding ``fraction``.
+
+        It belongs to no stream (no connection), so the source's stream
+        resolution never sees it; the coupling reads it from the source's
+        last evaluation. The share is clipped to [0, 1]. A controller that
+        splits one outlet over several links keeps their sum at or below 1.
+        """
+        return self.split_key_for(self.label)
 
     def __repr__(self):
         share = "" if self.fraction == 1.0 else f", fraction={self.fraction:g}"
@@ -167,10 +195,15 @@ class CoupledInlet:
     # (MultiPhaseVessel._inlet_trajectories_traced).
     follows_state = True
 
-    def __init__(self, source, fraction=1.0):
+    def __init__(self, source, fraction=1.0, split_key=None):
 
         self.source = source
         self.fraction = float(fraction)
+        self.split_key = split_key
+
+        # The share live_values last applied: the source controller's, or
+        # the fixed fraction.
+        self.applied_fraction = self.fraction
 
         self.override = None
         self.frozen = None
@@ -179,6 +212,21 @@ class CoupledInlet:
         # BaseStream's DynamicInlet setter writes these.
         self.controllable = ()
         self.parent_instance = None
+
+    def share(self):
+        """
+        The share of the source's outlet this link takes at the source's
+        last evaluation: what its controller set through the link's split
+        key, clipped to [0, 1], or the fixed fraction.
+        """
+
+        point = getattr(self.source, '_last_evaluation', None) or {}
+        conditions = point.get('operating_conditions') or {}
+
+        if self.split_key is None or self.split_key not in conditions:
+            return self.fraction
+
+        return np.minimum(np.maximum(conditions[self.split_key], 0.0), 1.0)
 
     def live_values(self):
         if self.source is None:
@@ -190,8 +238,11 @@ class CoupledInlet:
 
         values = self.source.outlet_values()
 
+        share = self.share()
+        self.applied_fraction = share
+
         if 'vol_flow' in values:
-            values['vol_flow'] = values['vol_flow'] * self.fraction
+            values['vol_flow'] = values['vol_flow'] * share
 
         return self.physical(values)
 
@@ -481,9 +532,10 @@ class ConcurrentVessel:
                 f"A link labelled {link.label!r} already exists; give one of "
                 "them a name.")
 
-        if not 0.0 < link.fraction <= 1.0:
+        # 0 is allowed: a closed split that the source's controller opens.
+        if not 0.0 <= link.fraction <= 1.0:
             raise ValueError(
-                f"Link {link.label} fraction must be in (0, 1], got "
+                f"Link {link.label} fraction must be in [0, 1], got "
                 f"{link.fraction}.")
 
         source = self.members[link.source]
@@ -507,7 +559,7 @@ class ConcurrentVessel:
         stream = copy.deepcopy(source.outlet_connections[0].stream)
         connection = sink.make_stream_connection(stream)
 
-        coupling = CoupledInlet(source, link.fraction)
+        coupling = CoupledInlet(source, link.fraction, link.split_key)
 
         for phase in connection.stream:
             phase.DynamicInlet = coupling
@@ -579,6 +631,44 @@ class ConcurrentVessel:
 
         return 1.0 - sum(link.fraction for link in self.links
                          if link.source == member_name)
+
+    def product_share_history(self, member_name=None):
+        """
+        Share of a member's outlet that no link took, over the last solve.
+
+        Follows the shares the links actually applied, recorded in
+        ``result.couplings``, so a split set by a controller is accounted
+        for. Defaults to the exit member. Before a solve, the fixed
+        fractions' share as a float.
+        """
+
+        if member_name is None:
+            member_name = self._exit_name()
+
+        if self.result is None:
+            return self.product_fraction_of(member_name)
+
+        share = np.ones(len(self.result.time))
+
+        for link in self.links:
+            if link.source != member_name:
+                continue
+
+            recorded = self.result.couplings.get(link.label, {})
+            taken = recorded.get('fraction')
+
+            share = share - (link.fraction if taken is None
+                             else np.ravel(np.asarray(taken, dtype=float)))
+
+        return np.maximum(share, 0.0)
+
+    def _final_product_share(self, member_name):
+        """The share no link took at the end of the last solve."""
+
+        sent = sum(link.coupling.applied_fraction for link in self.links
+                   if link.source == member_name)
+
+        return max(1.0 - float(sent), 0.0)
 
     # =================================================================
     # Structure
@@ -1619,7 +1709,12 @@ class ConcurrentVessel:
             pseudo._evaluate(t, states)
 
             for link in pseudo.links:
-                coupling_rows[link.label].append(link.coupling.last_served)
+                # The share the link took is recorded with what it carried:
+                # with a controlled split it is the only record of the
+                # manipulated variable, and the product follows it.
+                row = dict(link.coupling.last_served or {})
+                row['fraction'] = link.coupling.applied_fraction
+                coupling_rows[link.label].append(row)
 
             with pseudo._frozen_couplings():
                 for name in pseudo.order:
@@ -1856,8 +1951,10 @@ class ConcurrentVessel:
     def Outlet(self):
         """The exit member's outlet, less what the links send back."""
 
-        outlet = self.members[self._exit_name()].Outlet
-        share = self.product_fraction
+        name = self._exit_name()
+        outlet = self.members[name].Outlet
+        share = (self.product_fraction if self.result is None
+                 else self._final_product_share(name))
 
         if share == 1.0:
             return outlet
@@ -1879,9 +1976,9 @@ class ConcurrentVessel:
         if outputs is None:
             return None
 
-        share = self.product_fraction
+        share = self.product_share_history()
 
-        if share != 1.0 and 'vol_flow' in outputs:
+        if np.any(share != 1.0) and 'vol_flow' in outputs:
             outputs = dict(outputs)
             outputs['vol_flow'] = outputs['vol_flow'] * share
 
